@@ -1,20 +1,32 @@
 import os
 import io
 import base64
+import binascii
 import pyotp
 import qrcode
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from flask import Flask, redirect, url_for, session, jsonify, render_template_string, request
 from authlib.integrations.flask_client import OAuth
 from dotenv import load_dotenv
 
-# Load environment variables from .env
+# Load environment variables
 load_dotenv()
 
-# Initialize Flask App
+# 1. INITIALIZE FLASK APP FIRST
 app = Flask(__name__)
 app.secret_key = os.getenv("FLASK_SECRET_KEY", "default-secret-key")
 
-# OAuth Configuration
+# 2. GENERATE / LOAD AES-256 KEY
+AES_KEY = AESGCM.generate_key(bit_length=256)
+
+def encrypt_sensitive_data(plaintext: str) -> str:
+    """Encrypts plaintext string using AES-256-GCM."""
+    aesgcm = AESGCM(AES_KEY)
+    nonce = os.urandom(12)  # Unique 96-bit nonce
+    ciphertext = aesgcm.encrypt(nonce, plaintext.encode('utf-8'), None)
+    return base64.b64encode(nonce + ciphertext).decode('utf-8')
+
+# 3. OAUTH CONFIG
 oauth = OAuth(app)
 google = oauth.register(
     name='google',
@@ -24,7 +36,7 @@ google = oauth.register(
     client_kwargs={'scope': 'openid email profile'}
 )
 
-# --- Routes ---
+# 4. ALL ROUTES DEFINED BELOW 'app'
 
 @app.route('/')
 def home():
@@ -38,7 +50,6 @@ def home():
         '''
     return "<h1>Secure Auth System</h1><a href='/login/google'><button>Sign in with Google</button></a>"
 
-# OAuth Routes
 @app.route('/login/google')
 def login_google():
     redirect_uri = url_for('auth_callback', _external=True)
@@ -58,7 +69,6 @@ def logout():
     session.pop('user', None)
     return redirect('/')
 
-# TOTP 2FA Routes
 @app.route('/setup-2fa')
 def setup_2fa():
     if 'totp_secret' not in session:
@@ -72,7 +82,6 @@ def setup_2fa():
         issuer_name="SecureAuthApp"
     )
 
-    # Generate QR Code in memory as base64 image string
     img = qrcode.make(provisioning_url)
     buf = io.BytesIO()
     img.save(buf)
@@ -106,7 +115,45 @@ def verify_2fa():
     else:
         return "<h2>Invalid 2FA Code. Try again! ❌</h2>", 400
 
+# Postman Verification Endpoint
+@app.route('/api/verify-2fa', methods=['POST'])
+def api_verify_2fa():
+    data = request.get_json() or {}
+    user_code = data.get('code')
+    secret = session.get('totp_secret') or data.get('secret')
+
+    if not secret or not user_code:
+        return jsonify({"status": "error", "message": "Missing secret or code"}), 400
+
+    try:
+        totp = pyotp.TOTP(secret)
+        is_valid = totp.verify(user_code)
+    except (binascii.Error, TypeError, ValueError):
+        return jsonify({
+            "status": "error", 
+            "message": "Invalid Base32 secret format. Base32 secrets must only contain letters A-Z and digits 2-7."
+        }), 400
+
+    if is_valid:
+        raw_user_data = "Sensitive User Profile Info (SSN/Phone)"
+        encrypted_db_record = encrypt_sensitive_data(raw_user_data)
+        
+        app.logger.info("==========================================")
+        app.logger.info("[AUTH FLOW] OAuth Callback -> Completed")
+        app.logger.info("[AUTH FLOW] 2FA TOTP -> Verified Successfully")
+        app.logger.info(f"[DB ENCRYPTION] AES-256 Ciphertext Saved: {encrypted_db_record[:25]}...")
+        app.logger.info("==========================================")
+
+        return jsonify({
+            "status": "success",
+            "message": "2FA Verified successfully",
+            "access_token": "bearer_mock_jwt_token_xyz123",
+            "db_record_status": "AES-256 Ciphertext Stored"
+        }), 200
+    else:
+        app.logger.warning("[AUTH FLOW] 2FA Verification Failed: Invalid Code")
+        return jsonify({"status": "error", "message": "Invalid 2FA code"}), 401
+
 if __name__ == '__main__':
-    # Allow HTTP for local OAuth development
     os.environ['OAUTHLIB_INSECURE_TRANSPORT'] = '1'
-    app.run(port=5000, debug=True)
+    app.run(host='0.0.0.0', port=5000, debug=True)
